@@ -1,0 +1,71 @@
+name: fork-check
+on:
+  push:
+    branches: [ci-check]
+permissions:
+  contents: read
+env:
+  REF: fix/csharp-partial-save-merge
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { ref: "${{ env.REF }}", persist-credentials: false }
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: { go-version-file: go.mod }
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/go-build
+          key: gobuild-indexer-${{ github.run_id }}
+          restore-keys: gobuild-indexer-
+      - run: git rev-parse HEAD && /usr/bin/time -f "RESULT build secs=%e maxrss_kb=%M" go test -c -o indexer.test ./internal/indexer
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: indexer-test, path: indexer.test, retention-days: 1 }
+  resolver:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { ref: "${{ env.REF }}", persist-credentials: false }
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: { go-version-file: go.mod }
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/go-build
+          key: gobuild-resolver-${{ github.run_id }}
+          restore-keys: gobuild-resolver-
+      - run: go test ./internal/resolver/...
+  indexer:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix: { shard: [0, 1, 2, 3, 4, 5, 6, 7] }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { ref: "${{ env.REF }}", persist-credentials: false }
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: { go-version-file: go.mod }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: indexer-test, path: /tmp/bin }
+      - name: test
+        working-directory: internal/indexer
+        run: |
+          chmod +x /tmp/bin/indexer.test
+          /tmp/bin/indexer.test -test.list '.*' | grep -E '^(Test|Example|Fuzz)' > /tmp/names
+          one() {
+            awk -v s=$1 'NR%32==s' /tmp/names > /tmp/mine$1
+            /usr/bin/time -f "RESULT run$1 secs=%e maxrss_kb=%M" /tmp/bin/indexer.test -test.v -test.timeout 40m -test.run "^($(paste -sd'|' /tmp/mine$1))\$" > /tmp/out$1.log 2>&1
+          }
+          code=0; pids=
+          for k in 0 1 2 3; do one $(( ${{ matrix.shard }} * 4 + k )) & pids="$pids $!"; done
+          for p in $pids; do wait $p || code=1; done
+          cat /tmp/out*.log > /tmp/out.log
+          grep -h RESULT /tmp/out.log
+          echo "RESULT total=$(wc -l < /tmp/names) mine=$(cat /tmp/mine* | wc -l) pass=$(grep -c '^--- PASS' /tmp/out.log) skip=$(grep -c '^--- SKIP' /tmp/out.log) fail=$(grep -c '^--- FAIL' /tmp/out.log)"
+          grep -E '^ *--- FAIL|^panic' /tmp/out.log || true
+          grep -A12 'Error Trace' /tmp/out.log | head -80 || true
+          exit $code
